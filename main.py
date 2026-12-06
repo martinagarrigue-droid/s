@@ -18,6 +18,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, EmailStr, field_validator
 
+import db_engine
+from db_engine import DBEngineError
 from email_engine import EmailEngineError, send_admin_alert_email, send_report_email
 from natal_engine import (
     EphemerisCalculationError,
@@ -39,77 +41,44 @@ from teaser_copy import build_teaser
 
 logger = logging.getLogger("siderea.webhook")
 
-# REPORTS_DIR es la cola transaccional persistente (.pending/.lock/.done) --
-# ver _claim_payment/_fulfill_payment/_recover_pending_payments. Configurable
-# vía env var a propósito: el default (una carpeta relativa al código) vive
-# en el disco EFÍMERO de un servicio web de Render -- se borra en cada
-# redeploy y no está garantizado que sobreviva un restart de infraestructura.
-# Sin un disco persistente de Render montado y REPORTS_DIR apuntando ahí,
-# esta cola no cumple "cero pérdida de transacciones ante reinicios
-# abruptos": la recuperación al arrancar escanearía un disco nuevo y vacío,
-# sin encontrar nada que recuperar -- fallaría en silencio, dando falsa
-# confianza. Ver el resumen de esta entrega para el detalle.
+# REPORTS_DIR hoy solo sirve para los PDF de /api/generate-report (vista
+# completa pre-pago, servidos despues por /api/download/{report_id}) -- un
+# uso de corta vida, no critico, que puede vivir en disco efimero sin
+# problema (si se pierde un PDF de preview por un restart, el usuario lo
+# vuelve a pedir). La cola transaccional del webhook de pago YA NO vive
+# aca: ver db_engine.py. Esa migracion fue el fix real a un problema
+# documentado en versiones anteriores de este archivo -- el disco efimero
+# de un servicio web de Render (se borra en cada redeploy y en cada ciclo
+# de "spin down" del plan Free) podia perder pagos aprobados a mitad de
+# procesamiento, sin dejar rastro. Postgres (vease db_engine.py) vive en un
+# servicio separado con su propio disco persistente, ajeno a ese ciclo.
 REPORTS_DIR = Path(os.environ.get("REPORTS_DIR", str(Path(__file__).resolve().parent / "generated_reports")))
 REPORTS_DIR.mkdir(exist_ok=True, parents=True)
-
-_PENDING_PAYMENT_ID_RE = re.compile(r"^webhook-(\d+)\.pending$")
-
-
-def _find_recoverable_payment_ids() -> list[str]:
-    """Escanea REPORTS_DIR por transacciones interrumpidas (.pending sin .done).
-
-    Función pura y testeable a propósito, separada de _recover_pending_payments
-    (que además agenda las tareas de fondo, algo que solo tiene sentido
-    correr dentro del lifespan real de la app).
-
-    Por cada .pending encontrado, si también hay un .lock para el mismo
-    payment_id, se lo borra antes de devolver ese payment_id -- esta función
-    corre durante el arranque, ANTES de que el server acepte tráfico, así
-    que para una única instancia (el caso por default salvo que se escale
-    horizontalmente) cualquier .lock que quede en este momento es de un
-    proceso anterior que ya está muerto, nunca de un trabajo legítimamente
-    en curso.
-
-    ADVERTENCIA de alcance: con múltiples instancias/workers corriendo en
-    paralelo sobre el mismo disco compartido, esta asunción no se sostiene
-    -- un .lock podría pertenecer a un proceso hermano todavía vivo. Ese
-    escenario necesita un lock real con expiración (o un broker externo),
-    no archivos locales; no está resuelto acá.
-    """
-    payment_ids = []
-    for pending_path in sorted(REPORTS_DIR.glob("webhook-*.pending")):
-        match = _PENDING_PAYMENT_ID_RE.match(pending_path.name)
-        if not match:
-            logger.warning("Archivo .pending con nombre inesperado, se ignora: %s", pending_path.name)
-            continue
-
-        payment_id = match.group(1)
-
-        stale_lock = REPORTS_DIR / f"webhook-{payment_id}.lock"
-        if stale_lock.exists():
-            logger.warning(
-                "payment_id=%s tenía un .lock de un proceso anterior interrumpido; "
-                "se limpia antes de reintentar.", payment_id,
-            )
-            try:
-                stale_lock.unlink()
-            except OSError:
-                pass
-
-        payment_ids.append(payment_id)
-
-    return payment_ids
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Rutina de resurrección: reencola al arrancar cualquier pago que haya
-    quedado en .pending de un proceso anterior interrumpido (deploy, OOM,
-    restart de infraestructura) antes de terminar -- así ese pago no se
-    pierde para siempre solo porque Mercado Pago ya recibió su 200 OK y
-    nunca va a reintentar la notificación.
+    """Al arrancar: asegura el schema de la base y reencola pagos interrumpidos.
+
+    init_schema() se envuelve en try/except a proposito: sin DATABASE_URL
+    configurada (desarrollo local, o un smoke test del endpoint gratuito de
+    preview que no toca pagos) el resto de la app tiene que poder levantar
+    igual -- el error queda acotado a los endpoints que de verdad necesitan
+    la base (el webhook y su recuperacion de arranque), no tira abajo todo
+    el proceso. Mismo criterio que _get_mp_sdk() con MERCADOPAGO_ACCESS_TOKEN.
     """
-    payment_ids = _find_recoverable_payment_ids()
+    try:
+        db_engine.init_schema()
+        payment_ids = db_engine.recover_pending_payment_ids()
+    except DBEngineError as exc:
+        logger.error(
+            "No se pudo inicializar/consultar la base de pedidos al arrancar "
+            "(%s). El webhook de pagos no va a funcionar hasta que "
+            "DATABASE_URL este configurada y accesible. El resto de la app "
+            "sigue funcionando.", exc,
+        )
+        payment_ids = []
+
     if payment_ids:
         logger.warning(
             "Recuperación de arranque: %d pago(s) quedaron interrumpidos. Reencolando: %s",
@@ -147,34 +116,6 @@ FULL_REPORT_PRICE_ARS = 1000.00
 FULL_REPORT_TITLE = "Sidérea - Lectura Óptica Integral"
 
 _mp_sdk: mercadopago.SDK | None = None
-
-
-def _claim_payment(payment_id: str) -> bool:
-    """Reclama atómicamente un payment_id para su procesamiento.
-
-    Usa creación exclusiva de archivo (Path.touch(exist_ok=False), que
-    internamente es open() con O_EXCL) como primitiva atómica real a nivel
-    de sistema operativo -- a diferencia de un "if not exists(): create()",
-    que tiene una ventana de carrera entre el chequeo y la creación donde
-    dos llamadas concurrentes pueden pasar las dos, esto no puede ser
-    ganado por más de una a la vez: el sistema operativo garantiza que como
-    mucho una sola creación exclusiva tiene éxito.
-
-    Devuelve True si ESTA llamada reclamó el pago (nadie lo tenía reclamado
-    todavía); False si ya estaba reclamado -- una entrega duplicada de
-    Mercado Pago llegó primero (incluso en otro worker/proceso, si
-    comparten disco) o ya está completamente entregado.
-    """
-    done_path = REPORTS_DIR / f"webhook-{payment_id}.done"
-    if done_path.exists():
-        return False
-
-    pending_path = REPORTS_DIR / f"webhook-{payment_id}.pending"
-    try:
-        pending_path.touch(exist_ok=False)
-        return True
-    except FileExistsError:
-        return False
 
 
 def _get_mp_sdk() -> mercadopago.SDK:
@@ -386,12 +327,32 @@ def _alert_admin(payment_id: str, customer_email: str | None, stage: str, error:
         )
 
 
+def _retry_later(payment_id: str, stage: str, error: BaseException, customer_email: str | None) -> None:
+    """Deja el pedido listo para un proximo intento y, aparte, avisa al admin.
+
+    Separado de _alert_admin porque esto SIEMPRE tiene que pasar (el estado
+    en la base es la fuente de verdad para la recuperacion de arranque y
+    para notificaciones futuras), mientras que el mail de alerta es
+    best-effort y puede fallar sin que eso afecte la posibilidad de
+    reintentar.
+    """
+    try:
+        db_engine.mark_retry(payment_id, stage, str(error), customer_email)
+    except DBEngineError:
+        logger.critical(
+            "No se pudo registrar en la base el fallo de payment_id=%s (stage=%s) -- "
+            "ni siquiera queda constancia para reintentar mas tarde. Error original: %r",
+            payment_id, stage, error,
+        )
+    _alert_admin(payment_id, customer_email, stage, error)
+
+
 def _fulfill_payment(payment_id: str) -> None:
     """Verifica un pago, genera el informe y lo entrega por mail.
 
     Se invoca desde dos lugares: /api/webhook (recién claimeado un
-    payment_id nuevo) y _recover_pending_payments en el arranque (un
-    .pending sobrevivió a un proceso anterior interrumpido). Corre fuera
+    payment_id nuevo) y la recuperación de arranque en `lifespan` (un
+    pedido sobrevivió a un proceso anterior interrumpido). Corre fuera
     del hilo principal en ambos casos (BackgroundTasks o
     run_in_threadpool) -- por eso es sincrónica de punta a punta, sin
     async/await.
@@ -400,41 +361,25 @@ def _fulfill_payment(payment_id: str) -> None:
     Anthropic, pdf_engine/WeasyPrint, envío del mail) tiene su propio
     try/except: un pago aprobado que no se puede entregar es plata
     perdida y un cliente sin su informe, así que ninguna excepción se
-    traga en silencio -- todas disparan una alerta por mail a SMTP_EMAIL
-    con el payment_id, el email del cliente y el detalle del error, para
-    poder resolverlo a mano.
+    traga en silencio -- todas dejan el pedido en 'pending' (vía
+    _retry_later) para que un reintento futuro pueda completarlo, y
+    disparan una alerta por mail a SMTP_EMAIL con el payment_id, el email
+    del cliente y el detalle del error, para poder resolverlo a mano.
 
-    Cola transaccional persistente (.pending/.lock/.done), pensada para
-    sobrevivir a un reinicio abrupto del proceso, no solo a una
-    notificación duplicada:
-    - .pending ya existe al entrar acá (lo crea _claim_payment antes de
-      responder 200 a Mercado Pago, o ya estaba ahí si esto es una
-      recuperación de arranque). Se borra recién cuando TODO termina bien.
-    - .lock se reclama acá mismo, de forma atómica, para que dos intentos
-      concurrentes de procesar el MISMO payment_id (una recuperación de
-      arranque solapada con una notificación real, o dos workers sobre el
-      mismo disco) no dupliquen el trabajo -- el que no consigue el lock
-      se retira sin tocar nada. Se libera siempre en el `finally`, haya
-      éxito o error, para no bloquear un reintento futuro.
-    - .done se crea solo tras un envío de mail exitoso. Mientras no exista,
-      un pago sigue siendo candidato a reintento (por una notificación
-      posterior de Mercado Pago o por la recuperación de arranque) --
-      justamente lo que se necesita si el proceso muere a mitad de camino.
+    Estado persistido en Postgres (ver db_engine.py), no en archivos:
+    - begin_processing() marca 'processing' de forma atómica -- si la fila
+      ya estaba en 'processing' (otro intento concurrente) o en 'done'
+      (entrega ya completada, notificación duplicada), esta llamada no
+      hace nada y devuelve False: no hay doble trabajo.
+    - mark_delivered() marca 'done' recién tras un envío de mail exitoso.
+    - mark_retry() vuelve a 'pending' ante cualquier fallo (o pago
+      todavía no aprobado), dejando el pedido disponible para la próxima
+      notificación de Mercado Pago o la próxima recuperación de arranque.
     """
-    done_path = REPORTS_DIR / f"webhook-{payment_id}.done"
-    pending_path = REPORTS_DIR / f"webhook-{payment_id}.pending"
-    lock_path = REPORTS_DIR / f"webhook-{payment_id}.lock"
-
-    if done_path.exists():
-        logger.info("payment_id=%s ya fue entregado antes; se ignora la notificación duplicada.", payment_id)
-        return
-
-    try:
-        lock_path.touch(exist_ok=False)
-    except FileExistsError:
+    if not db_engine.begin_processing(payment_id):
         logger.info(
-            "payment_id=%s ya se está procesando en otro hilo/proceso; se omite este intento.",
-            payment_id,
+            "payment_id=%s ya está siendo procesado, ya fue entregado, o no "
+            "fue reclamado antes -- se omite este intento.", payment_id,
         )
         return
 
@@ -450,14 +395,22 @@ def _fulfill_payment(payment_id: str) -> None:
             payment = payment_result.get("response") or {}
         except (mercadopago.MercadoPagoError, requests.exceptions.RequestException, HTTPException) as exc:
             logger.exception("No se pudo verificar payment_id=%s contra Mercado Pago.", payment_id)
-            _alert_admin(payment_id, customer_email, "verificacion_mercadopago", exc)
+            _retry_later(payment_id, "verificacion_mercadopago", exc, customer_email)
             return
 
         if payment.get("status") != "approved":
             # No es un error -- es un estado normal y transitorio (pendiente,
-            # rechazado). No alertamos; un reintento posterior de Mercado
-            # Pago, una vez que cambie el estado, va a completar la entrega.
+            # rechazado). Vuelve a 'pending' sin alertar al admin; un
+            # reintento posterior de Mercado Pago, una vez que cambie el
+            # estado, va a completar la entrega.
             logger.info("payment_id=%s todavía no está aprobado (status=%s).", payment_id, payment.get("status"))
+            try:
+                db_engine.mark_retry(payment_id, "pago_no_aprobado", f"status={payment.get('status')}")
+            except DBEngineError:
+                logger.critical(
+                    "No se pudo registrar en la base que payment_id=%s sigue sin aprobar.",
+                    payment_id,
+                )
             return
 
         metadata = payment.get("metadata") or {}
@@ -468,9 +421,10 @@ def _fulfill_payment(payment_id: str) -> None:
 
         if not (date_str and time_str and location and customer_email):
             logger.warning("payment_id=%s aprobado pero falta metadata: %r", payment_id, metadata)
-            _alert_admin(
-                payment_id, customer_email, "metadata_incompleta",
+            _retry_later(
+                payment_id, "metadata_incompleta",
                 ValueError(f"metadata incompleta en un pago aprobado: {metadata!r}"),
+                customer_email,
             )
             return
 
@@ -481,7 +435,7 @@ def _fulfill_payment(payment_id: str) -> None:
             )
         except Exception as exc:
             logger.exception("natal_engine falló para payment_id=%s.", payment_id)
-            _alert_admin(payment_id, customer_email, "natal_engine", exc)
+            _retry_later(payment_id, "natal_engine", exc, customer_email)
             return
 
         # --- Etapa 3: report_engine (llamada real a la API de Anthropic) ----
@@ -489,11 +443,11 @@ def _fulfill_payment(payment_id: str) -> None:
             report = generate_report(chart)
         except (MissingAPIKeyError, LLMGenerationError, LLMRefusalError) as exc:
             logger.exception("report_engine (Anthropic) falló para payment_id=%s.", payment_id)
-            _alert_admin(payment_id, customer_email, "report_engine_anthropic", exc)
+            _retry_later(payment_id, "report_engine_anthropic", exc, customer_email)
             return
         except Exception as exc:
             logger.exception("Fallo inesperado en report_engine para payment_id=%s.", payment_id)
-            _alert_admin(payment_id, customer_email, "report_engine_anthropic", exc)
+            _retry_later(payment_id, "report_engine_anthropic", exc, customer_email)
             return
 
         # --- Etapa 4: pdf_engine (WeasyPrint), a un archivo temporal --------
@@ -510,11 +464,11 @@ def _fulfill_payment(payment_id: str) -> None:
             generate_pdf(chart, report, pdf_path)
         except PDFExportError as exc:
             logger.exception("pdf_engine (WeasyPrint) falló para payment_id=%s.", payment_id)
-            _alert_admin(payment_id, customer_email, "pdf_engine_weasyprint", exc)
+            _retry_later(payment_id, "pdf_engine_weasyprint", exc, customer_email)
             return
         except Exception as exc:
             logger.exception("Fallo inesperado en pdf_engine para payment_id=%s.", payment_id)
-            _alert_admin(payment_id, customer_email, "pdf_engine_weasyprint", exc)
+            _retry_later(payment_id, "pdf_engine_weasyprint", exc, customer_email)
             return
 
         # --- Etapa 5: entrega por mail al cliente ----------------------------
@@ -522,40 +476,37 @@ def _fulfill_payment(payment_id: str) -> None:
             send_report_email(customer_email, pdf_path)
         except EmailEngineError as exc:
             logger.exception("No se pudo enviar el informe a %s (payment_id=%s).", customer_email, payment_id)
-            _alert_admin(payment_id, customer_email, "email_delivery", exc)
+            _retry_later(payment_id, "email_delivery", exc, customer_email)
             return
 
-        # Transición atómica de estado: primero el nuevo estado (.done),
-        # después se retira el viejo (.pending). Si el proceso muriera
-        # justo entre estas dos líneas, .pending Y .done coexistirían --
-        # pero eso es seguro: el chequeo de done_path.exists() al principio
-        # de esta función sigue ganando, así que un reintento posterior no
-        # reprocesaría ni remandaría el mail.
-        done_path.touch()
         try:
-            pending_path.unlink()
-        except FileNotFoundError:
-            pass
+            db_engine.mark_delivered(payment_id, customer_email, date_str, time_str, location)
+        except DBEngineError as exc:
+            # El mail SALIO -- si esto falla, no queremos que un reintento
+            # futuro lo reenvie. Se loguea en CRITICAL para revision manual,
+            # pero no se re-levanta la fila a 'pending': el estado real
+            # (entregado) ya ocurrio, lo que falta es solo el registro.
+            logger.critical(
+                "El informe SI se envio a %s (payment_id=%s) pero no se pudo "
+                "marcar como entregado en la base (%s). Revisar manualmente "
+                "para evitar un reenvio duplicado.",
+                customer_email, payment_id, exc,
+            )
         logger.info("Informe entregado por mail a %s (payment_id=%s).", customer_email, payment_id)
 
     except Exception as exc:
         # Red de seguridad final: cualquier cosa no prevista en las etapas de
         # arriba (un bug propio, algo que se nos escapó) tampoco se pierde en
-        # silencio. .pending queda intacto a propósito -- un reintento
-        # (notificación posterior o recuperación de arranque) todavía puede
-        # completar la entrega.
+        # silencio -- vuelve a 'pending' igual que cualquier otro fallo, para
+        # que un reintento futuro todavía pueda completar la entrega.
         logger.exception("Fallo no clasificado procesando payment_id=%s.", payment_id)
-        _alert_admin(payment_id, customer_email, "desconocido", exc)
+        _retry_later(payment_id, "desconocido", exc, customer_email)
     finally:
         if pdf_path:
             try:
                 os.unlink(pdf_path)
             except OSError:
                 pass
-        try:
-            lock_path.unlink()
-        except FileNotFoundError:
-            pass
 
 
 @app.post("/api/webhook")
@@ -568,20 +519,23 @@ async def mercadopago_webhook(request: Request, background_tasks: BackgroundTask
     manda ambos según cómo esté configurada la integración.
 
     Registro garantizado ANTES del 200: si el payment_id es válido,
-    _claim_payment() crea su archivo .pending en disco de forma síncrona,
+    db_engine.claim_payment() inserta su fila en la base, de forma síncrona,
     en esta misma request, antes de que la función retorne. Esto pasa
     ANTES de agendar el BackgroundTask y ANTES del `return` que produce el
     200 OK -- es la garantía real. Si el proceso se cae un milisegundo
     después de que Mercado Pago reciba ese 200 (un redeploy, un restart
-    por límite de recursos) y la BackgroundTask nunca llega a correr, el
-    .pending ya está en disco: no se perdió, y _recover_pending_payments
-    lo va a reencolar en el próximo arranque (ver advertencia sobre disco
-    persistente junto a REPORTS_DIR más arriba en este archivo).
+    por límite de recursos, el "spin down" del plan Free) la fila ya está
+    en la base: no se perdió, y la recuperación de arranque (ver
+    `lifespan`) la va a reencolar en el próximo arranque. A diferencia de
+    la vieja cola de archivos, esto es cierto incluso si TODO el disco del
+    web service se reinicia desde cero -- Postgres vive en un servicio
+    aparte.
 
-    _claim_payment() es también la defensa de concurrencia: usa creación
-    exclusiva de archivo, atómica a nivel de sistema operativo, así que
-    dos notificaciones casi simultáneas para el mismo payment_id (o dos
-    workers sobre el mismo disco) nunca agendan la tarea dos veces.
+    Si la base no está disponible en este momento (ver except DBEngineError
+    abajo), se responde con 500 a propósito -- Mercado Pago reintenta la
+    notificación más tarde según su propia política de reintentos. Devolver
+    200 ahí sería mentir: le estaríamos diciendo a Mercado Pago "ya lo
+    registré" cuando en realidad no se guardó nada.
     """
     payment_id = None
 
@@ -604,14 +558,26 @@ async def mercadopago_webhook(request: Request, background_tasks: BackgroundTask
         payment_id = str(payment_id)
         # payment_id llega de un POST público, sin verificación de firma --
         # nunca confiar en su forma. Los IDs de pago de Mercado Pago son
-        # siempre numéricos; validar esto ANTES de tocar el filesystem o de
-        # mandarlo a la API evita que un valor con "../" o similar termine
-        # construyendo una ruta fuera de REPORTS_DIR.
+        # siempre numéricos; validar esto ANTES de tocar la base o de
+        # mandarlo a la API evita valores con forma inesperada.
         if not payment_id.isdigit():
             logger.warning("payment_id con formato inesperado, se ignora: %r", payment_id)
             return {"status": "ignored"}
 
-        if _claim_payment(payment_id):
+        try:
+            claimed = db_engine.claim_payment(payment_id)
+        except DBEngineError as exc:
+            logger.error(
+                "No se pudo reclamar payment_id=%s: la base de pedidos no "
+                "respondió (%s). Devolviendo error para que Mercado Pago "
+                "reintente la notificación.", payment_id, exc,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="No se pudo registrar la notificación, reintentar más tarde.",
+            ) from exc
+
+        if claimed:
             background_tasks.add_task(_fulfill_payment, payment_id)
         else:
             logger.info(

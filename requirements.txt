@@ -11,3 +11,4 @@ uvicorn
 jinja2
 mercadopago==3.5.0
 email-validator
+psycopg[binary]==3.2.3

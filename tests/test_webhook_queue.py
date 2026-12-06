@@ -1,18 +1,30 @@
-"""Tests de la cola transaccional persistente del webhook (.pending/.lock/.done).
+"""Tests del flujo de entrega end-to-end del webhook, contra Postgres real.
 
-Cubre la garantía central pedida: un pago aceptado (payment_id reclamado)
-no se pierde si el proceso muere antes de terminar de procesarlo, y dos
-intentos concurrentes sobre el mismo payment_id nunca hacen el trabajo
-(y gastan créditos de Anthropic) dos veces.
+Cubre la garantía central pedida: un pago aprobado (payment_id reclamado en
+`orders`) no se pierde si el proceso muere antes de terminar de procesarlo,
+y dos intentos concurrentes sobre el mismo payment_id nunca hacen el
+trabajo (y gastan créditos de Anthropic) dos veces. Antes esto se probaba
+contra archivos .pending/.lock/.done; ahora contra las mismas filas de
+`orders` que usa producción, vía una Postgres de test real -- no un mock,
+por el mismo motivo que pdf_engine se prueba con WeasyPrint real: la
+atomicidad de una transición de estado no la puede garantizar un doble de
+prueba, solo la base de datos de verdad.
 """
 
 import asyncio
+import os
 from unittest.mock import MagicMock, patch
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+import db_engine as db
 import main
+
+TEST_DATABASE_URL = os.environ.get(
+    "TEST_DATABASE_URL", "postgresql://postgres:postgres@localhost/siderea_test"
+)
 
 
 class FakeMPResponse(dict):
@@ -31,9 +43,24 @@ def _approved_payment(**metadata_overrides):
     return FakeMPResponse({"status": 200, "response": {"status": "approved", "metadata": metadata}})
 
 
+def _order_row(payment_id):
+    with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as conn:
+        return conn.execute(
+            "SELECT status, last_error_stage FROM orders WHERE payment_id = %s",
+            (payment_id,),
+        ).fetchone()
+
+
 @pytest.fixture(autouse=True)
-def isolated_reports_dir(tmp_path, monkeypatch):
-    """Cada test corre contra su propio REPORTS_DIR, no el generated_reports/ real."""
+def isolated_db(tmp_path, monkeypatch):
+    """Cada test corre contra la tabla `orders` de una Postgres de test real,
+    truncada antes de cada caso, y contra su propio REPORTS_DIR (que hoy
+    solo guarda los PDF de la vista previa paga, no la cola del webhook)."""
+    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
+    db.init_schema()
+    with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as conn:
+        conn.execute("TRUNCATE TABLE orders")
+
     reports_dir = tmp_path / "generated_reports"
     reports_dir.mkdir()
     monkeypatch.setattr(main, "REPORTS_DIR", reports_dir)
@@ -47,7 +74,7 @@ def client():
 
 
 def _mock_success_pipeline():
-    """Parchea natal_engine/report_engine/pdf_engine/email_engine para que
+    """Parchea natal_engine/report_engine/pdf_engine para que
     _fulfill_payment corra de punta a punta sin red real."""
     return (
         patch("main.generate_natal_chart", lambda **kw: {"fake": "chart"}),
@@ -56,39 +83,32 @@ def _mock_success_pipeline():
     )
 
 
-# --- _claim_payment: la primitiva atómica ----------------------------------
+# --- _fulfill_payment: begin_processing evita procesamiento duplicado ------
 
 
-def test_claim_payment_succeeds_once_second_call_fails(isolated_reports_dir):
-    assert main._claim_payment("111") is True
-    assert main._claim_payment("111") is False
-    assert (isolated_reports_dir / "webhook-111.pending").exists()
-
-
-def test_claim_payment_fails_if_already_done(isolated_reports_dir):
-    (isolated_reports_dir / "webhook-222.done").touch()
-
-    assert main._claim_payment("222") is False
-    assert not (isolated_reports_dir / "webhook-222.pending").exists()
-
-
-# --- _fulfill_payment: el lock evita procesamiento concurrente duplicado --
-
-
-def test_fulfill_payment_skips_silently_if_locked_by_another_worker(isolated_reports_dir):
-    (isolated_reports_dir / "webhook-333.lock").touch()
+def test_fulfill_payment_skips_silently_if_already_processing():
+    db.claim_payment("333")
+    db.begin_processing("333")  # ya "en curso" por otro worker
     sdk = MagicMock()
     main._mp_sdk = sdk
 
     main._fulfill_payment("333")
 
     sdk.payment.assert_not_called()
-    # El lock ajeno no se toca -- no es nuestro para liberarlo.
-    assert (isolated_reports_dir / "webhook-333.lock").exists()
+    assert _order_row("333") == ("processing", None)
 
 
-def test_fulfill_payment_releases_lock_after_success(isolated_reports_dir):
-    (isolated_reports_dir / "webhook-444.pending").touch()
+def test_fulfill_payment_skips_silently_if_not_claimed():
+    sdk = MagicMock()
+    main._mp_sdk = sdk
+
+    main._fulfill_payment("not-claimed")
+
+    sdk.payment.assert_not_called()
+
+
+def test_fulfill_payment_marks_done_after_success():
+    db.claim_payment("444")
     sdk = MagicMock()
     sdk.payment.return_value.get.return_value = _approved_payment()
     main._mp_sdk = sdk
@@ -97,13 +117,11 @@ def test_fulfill_payment_releases_lock_after_success(isolated_reports_dir):
     with p1, p2, p3, patch("main.send_report_email", lambda email, path: None):
         main._fulfill_payment("444")
 
-    assert not (isolated_reports_dir / "webhook-444.lock").exists()
-    assert (isolated_reports_dir / "webhook-444.done").exists()
-    assert not (isolated_reports_dir / "webhook-444.pending").exists()
+    assert _order_row("444") == ("done", None)
 
 
-def test_fulfill_payment_releases_lock_and_keeps_pending_on_failure(isolated_reports_dir):
-    (isolated_reports_dir / "webhook-555.pending").touch()
+def test_fulfill_payment_reverts_to_pending_on_failure_and_alerts_admin():
+    db.claim_payment("555")
     sdk = MagicMock()
     sdk.payment.return_value.get.return_value = _approved_payment()
     main._mp_sdk = sdk
@@ -113,32 +131,43 @@ def test_fulfill_payment_releases_lock_and_keeps_pending_on_failure(isolated_rep
         main._fulfill_payment("555")
 
     fake_alert.assert_called_once()
-    # El lock se libera (para permitir un reintento futuro), pero .pending
-    # queda -- el trabajo no se completó, así que sigue siendo candidato.
-    assert not (isolated_reports_dir / "webhook-555.lock").exists()
-    assert (isolated_reports_dir / "webhook-555.pending").exists()
-    assert not (isolated_reports_dir / "webhook-555.done").exists()
+    assert _order_row("555") == ("pending", "natal_engine")
+    # Vuelve a ser candidato a un reintento futuro.
+    assert db.begin_processing("555") is True
+
+
+def test_fulfill_payment_leaves_pending_without_alert_if_not_approved():
+    db.claim_payment("666")
+    sdk = MagicMock()
+    sdk.payment.return_value.get.return_value = FakeMPResponse(
+        {"status": 200, "response": {"status": "pending", "metadata": {}}}
+    )
+    main._mp_sdk = sdk
+
+    with patch("main._alert_admin") as fake_alert:
+        main._fulfill_payment("666")
+
+    fake_alert.assert_not_called()
+    assert _order_row("666") == ("pending", "pago_no_aprobado")
 
 
 # --- POST /api/webhook: registro pre-response + no reclama dos veces ------
 
 
-def test_webhook_full_success_flow_creates_and_clears_markers(client, isolated_reports_dir):
+def test_webhook_full_success_flow_marks_order_done(client):
     sdk = MagicMock()
     sdk.payment.return_value.get.return_value = _approved_payment()
     main._mp_sdk = sdk
 
     p1, p2, p3 = _mock_success_pipeline()
     with p1, p2, p3, patch("main.send_report_email", lambda email, path: None):
-        response = client.post("/api/webhook", json={"type": "payment", "data": {"id": "666"}})
+        response = client.post("/api/webhook", json={"type": "payment", "data": {"id": "777"}})
 
     assert response.status_code == 200
-    assert (isolated_reports_dir / "webhook-666.done").exists()
-    assert not (isolated_reports_dir / "webhook-666.pending").exists()
-    assert not (isolated_reports_dir / "webhook-666.lock").exists()
+    assert _order_row("777") == ("done", None)
 
 
-def test_webhook_duplicate_delivery_does_not_reprocess(client, isolated_reports_dir):
+def test_webhook_duplicate_notification_does_not_reprocess(client):
     sdk = MagicMock()
     sdk.payment.return_value.get.return_value = _approved_payment()
     main._mp_sdk = sdk
@@ -146,68 +175,39 @@ def test_webhook_duplicate_delivery_does_not_reprocess(client, isolated_reports_
     sent = []
     p1, p2, p3 = _mock_success_pipeline()
     with p1, p2, p3, patch("main.send_report_email", lambda email, path: sent.append(email)):
-        client.post("/api/webhook", json={"type": "payment", "data": {"id": "777"}})
-        client.post("/api/webhook", json={"type": "payment", "data": {"id": "777"}})
+        client.post("/api/webhook", json={"type": "payment", "data": {"id": "888"}})
+        client.post("/api/webhook", json={"type": "payment", "data": {"id": "888"}})
 
     assert len(sent) == 1
 
 
-def test_webhook_rejects_non_numeric_payment_id(client, isolated_reports_dir):
+def test_webhook_rejects_non_numeric_payment_id(client):
     response = client.post(
         "/api/webhook", json={"type": "payment", "data": {"id": "../../etc/passwd"}}
     )
 
     assert response.status_code == 200
     assert response.json()["status"] == "ignored"
-    assert list(isolated_reports_dir.iterdir()) == []
+    with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as conn:
+        count = conn.execute("SELECT count(*) FROM orders").fetchone()[0]
+    assert count == 0
 
 
-# --- Recuperación de arranque: encuentra .pending, limpia .lock huérfano --
+def test_webhook_returns_503_if_database_unreachable(client, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:1/no_existe")
+
+    response = client.post("/api/webhook", json={"type": "payment", "data": {"id": "999"}})
+
+    assert response.status_code == 503
 
 
-def test_find_recoverable_payment_ids_returns_pending_payment_ids(isolated_reports_dir):
-    (isolated_reports_dir / "webhook-888.pending").touch()
-    (isolated_reports_dir / "webhook-999.pending").touch()
-
-    assert sorted(main._find_recoverable_payment_ids()) == ["888", "999"]
+# --- Recuperación de arranque: reencola processing/pending interrumpidos --
 
 
-def test_find_recoverable_payment_ids_ignores_already_done(isolated_reports_dir):
-    (isolated_reports_dir / "webhook-111.pending").touch()
-    (isolated_reports_dir / "webhook-222.pending").touch()
-    (isolated_reports_dir / "webhook-222.done").touch()
-
-    # .pending de un pago ya .done no debería existir en la práctica (se
-    # borra al completar), pero si por algo raro coexisten, no hay
-    # obligación de excluirlo acá: _fulfill_payment ya lo hace de forma
-    # segura (done_path.exists() al principio). Esta prueba solo confirma
-    # que el scan en sí no explota ni se confunde con archivos mixtos.
-    found = main._find_recoverable_payment_ids()
-    assert "111" in found
-
-
-def test_find_recoverable_payment_ids_cleans_up_stale_lock(isolated_reports_dir):
-    (isolated_reports_dir / "webhook-333.pending").touch()
-    (isolated_reports_dir / "webhook-333.lock").touch()
-
-    payment_ids = main._find_recoverable_payment_ids()
-
-    assert payment_ids == ["333"]
-    assert not (isolated_reports_dir / "webhook-333.lock").exists()
-
-
-def test_find_recoverable_payment_ids_ignores_malformed_filenames(isolated_reports_dir):
-    (isolated_reports_dir / "webhook-444.pending").touch()
-    (isolated_reports_dir / "webhook-not-a-number.pending").touch()
-
-    assert main._find_recoverable_payment_ids() == ["444"]
-
-
-def test_lifespan_recovers_interrupted_payment_on_startup(isolated_reports_dir):
-    # Simula un .pending dejado por un proceso anterior interrumpido a
-    # mitad de camino, con un .lock huérfano del mismo crash.
-    (isolated_reports_dir / "webhook-321.pending").touch()
-    (isolated_reports_dir / "webhook-321.lock").touch()
+def test_lifespan_recovers_interrupted_payment_on_startup():
+    # Simula un pago reclamado y en curso cuando el proceso anterior murió.
+    db.claim_payment("321")
+    db.begin_processing("321")
 
     sdk = MagicMock()
     sdk.payment.return_value.get.return_value = _approved_payment()
@@ -230,5 +230,17 @@ def test_lifespan_recovers_interrupted_payment_on_startup(isolated_reports_dir):
         asyncio.run(run_lifespan_and_wait())
 
     assert sent == ["buyer@example.com"]
-    assert (isolated_reports_dir / "webhook-321.done").exists()
-    assert not (isolated_reports_dir / "webhook-321.pending").exists()
+    assert _order_row("321") == ("done", None)
+
+
+def test_lifespan_tolerates_missing_database_url(monkeypatch):
+    """Sin DATABASE_URL (dev local sin Postgres configurada), el resto de
+    la app tiene que poder arrancar igual -- el error queda acotado a los
+    endpoints que de verdad necesitan la base."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    async def run_lifespan():
+        async with main.lifespan(main.app):
+            pass
+
+    asyncio.run(run_lifespan())  # no debe lanzar
