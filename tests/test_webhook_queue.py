@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 
 import db_engine as db
 import main
+import rate_limit
 
 TEST_DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL", "postgresql://postgres:postgres@localhost/siderea_test"
@@ -65,6 +66,14 @@ def isolated_db(tmp_path, monkeypatch):
     reports_dir.mkdir()
     monkeypatch.setattr(main, "REPORTS_DIR", reports_dir)
     monkeypatch.setattr(main, "_mp_sdk", None)
+
+    # Los límites de tasa y el tope de alertas son estado global en memoria
+    # (ver rate_limit.py y main._admin_alert_sent_at) -- sin resetearlos
+    # entre tests, los que ya pegaron varios POST al mismo endpoint
+    # empiezan a chocar con un 429/alerta-suprimida que no tiene nada que
+    # ver con lo que ese test en particular está probando.
+    rate_limit._hits.clear()
+    monkeypatch.setattr(main, "_admin_alert_sent_at", [])
     yield reports_dir
 
 
@@ -77,7 +86,7 @@ def _mock_success_pipeline():
     """Parchea natal_engine/report_engine/pdf_engine para que
     _fulfill_payment corra de punta a punta sin red real."""
     return (
-        patch("main.generate_natal_chart", lambda **kw: {"fake": "chart"}),
+        patch("main.generate_natal_chart", lambda **kw: {"fake": "chart", "subject": {}}),
         patch("main.generate_report", lambda chart: {"full_text": "x"}),
         patch("main.generate_pdf", lambda chart, report, path: open(path, "wb").write(b"%PDF-1.4 x")),
     )
@@ -231,6 +240,84 @@ def test_lifespan_recovers_interrupted_payment_on_startup():
 
     assert sent == ["buyer@example.com"]
     assert _order_row("321") == ("done", None)
+
+
+# --- /api/generate-report: gateado por TEST_PDF_TOKEN ----------------------
+
+
+def test_generate_report_rejects_without_token(client, monkeypatch):
+    monkeypatch.setenv("TEST_PDF_TOKEN", "el-secreto-real")
+
+    response = client.post(
+        "/api/generate-report",
+        json={
+            "date": "1990-05-12", "time": "14:30",
+            "location": "Buenos Aires, Argentina", "email": "x@x.com",
+        },
+    )
+
+    assert response.status_code == 403
+
+
+def test_generate_report_rejects_wrong_token(client, monkeypatch):
+    monkeypatch.setenv("TEST_PDF_TOKEN", "el-secreto-real")
+
+    response = client.post(
+        "/api/generate-report",
+        headers={"X-Test-Token": "adivinando"},
+        json={
+            "date": "1990-05-12", "time": "14:30",
+            "location": "Buenos Aires, Argentina", "email": "x@x.com",
+        },
+    )
+
+    assert response.status_code == 403
+
+
+def test_generate_report_rejects_everyone_if_token_not_configured(client, monkeypatch):
+    monkeypatch.delenv("TEST_PDF_TOKEN", raising=False)
+
+    response = client.post(
+        "/api/generate-report",
+        headers={"X-Test-Token": "cualquier-cosa"},
+        json={
+            "date": "1990-05-12", "time": "14:30",
+            "location": "Buenos Aires, Argentina", "email": "x@x.com",
+        },
+    )
+
+    assert response.status_code == 403
+
+
+def test_generate_report_accepts_correct_token(client, monkeypatch):
+    monkeypatch.setenv("TEST_PDF_TOKEN", "el-secreto-real")
+
+    p1, p2, p3 = _mock_success_pipeline()
+    with p1, p2, p3:
+        response = client.post(
+            "/api/generate-report",
+            headers={"X-Test-Token": "el-secreto-real"},
+            json={
+                "date": "1990-05-12", "time": "14:30",
+                "location": "Buenos Aires, Argentina", "email": "x@x.com",
+            },
+        )
+
+    assert response.status_code == 200
+    assert "pdf_url" in response.json()
+
+
+# --- Tope global de mails de alerta al admin --------------------------------
+
+
+def test_admin_alert_is_capped_and_then_suppressed(monkeypatch):
+    sent = []
+    monkeypatch.setattr(main, "send_admin_alert_email", lambda **kw: sent.append(kw))
+
+    for i in range(main._ADMIN_ALERT_MAX_PER_WINDOW + 3):
+        main._alert_admin(f"payment-{i}", "cliente@example.com", "etapa_x", RuntimeError("boom"))
+
+    assert len(sent) == main._ADMIN_ALERT_MAX_PER_WINDOW
 
 
 def test_lifespan_tolerates_missing_database_url(monkeypatch):

@@ -3,6 +3,8 @@ import logging
 import os
 import re
 import tempfile
+import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date as date_type, time as time_type
@@ -10,7 +12,7 @@ from pathlib import Path
 
 import mercadopago
 import requests
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -19,6 +21,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, EmailStr, field_validator
 
 import db_engine
+import rate_limit
 from db_engine import DBEngineError
 from email_engine import EmailEngineError, send_admin_alert_email, send_report_email
 from natal_engine import (
@@ -95,12 +98,40 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Sidérea", lifespan=lifespan)
+# docs_url/redoc_url/openapi_url en None: esta API no tiene consumidores
+# externos que necesiten Swagger/Redoc -- dejarlos prendidos solo expone
+# gratis la forma completa de la API (rutas, esquemas) a cualquiera que
+# los pida, sin ningún beneficio para este producto.
+app = FastAPI(title="Sidérea", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 templates = Jinja2Templates(directory="templates")
 
 _REPORT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+# Límites de tasa por IP para endpoints sin autenticación que cuestan
+# compute o dinero real (geocoding, Anthropic, Mercado Pago). Defensa best
+# effort -- ver rate_limit.py para las limitaciones. Generosos a propósito
+# en /api/webhook: ahí "el cliente" suele ser la infraestructura de
+# Mercado Pago, no el comprador final, y un límite demasiado ajustado
+# podría rechazar notificaciones legítimas.
+
+
+def _rate_limit_calculate(request: Request) -> None:
+    rate_limit.check(request, "calculate", max_requests=20, window_seconds=60)
+
+
+def _rate_limit_generate_report(request: Request) -> None:
+    rate_limit.check(request, "generate_report", max_requests=5, window_seconds=60)
+
+
+def _rate_limit_create_preference(request: Request) -> None:
+    rate_limit.check(request, "create_preference", max_requests=10, window_seconds=60)
+
+
+def _rate_limit_webhook(request: Request) -> None:
+    rate_limit.check(request, "webhook", max_requests=120, window_seconds=60)
+
 
 _FIELD_LABELS = {
     "date": "la fecha de nacimiento",
@@ -190,7 +221,7 @@ async def read_index(request: Request):
     return templates.TemplateResponse(request, "index.html")
 
 
-@app.post("/api/calculate")
+@app.post("/api/calculate", dependencies=[Depends(_rate_limit_calculate)])
 async def calculate(payload: ChartRequest):
     """Vista previa gratuita: solo natal_engine (rápido, sin costo de LLM).
 
@@ -219,14 +250,39 @@ async def calculate(payload: ChartRequest):
     }
 
 
-@app.post("/api/generate-report")
-async def generate_report_endpoint(payload: ChartRequest):
-    """Informe completo (LLM + PDF): reservado para después del pago.
+def _require_test_token(x_test_token: str | None = Header(default=None)) -> None:
+    """Gatea /api/generate-report con un secreto compartido.
 
-    Todavía no está gateado por una confirmación de pago real — eso llega
-    con el webhook de Mercado Pago (ver /api/create-preference) — pero
-    vive en su propio endpoint, separado de la vista previa gratuita, para
-    que ese enganche sea un solo punto de cambio cuando se implemente.
+    Este endpoint hace un trabajo con costo real (Anthropic + WeasyPrint)
+    y el frontend público NUNCA lo llama -- el flujo de compra real pasa
+    por /api/create-preference y la entrega la hace _fulfill_payment
+    directamente, sin pasar por esta ruta HTTP. Sin este gate, cualquiera
+    en internet podía generar informes completos gratis, indefinidamente,
+    con solo mandar un POST -- el agujero de costo más grave encontrado en
+    esta revisión. Se deja vivo (en vez de borrarlo) solo para poder
+    probarlo a mano con TEST_PDF_TOKEN, la variable que ya está configurada
+    en Render sin usarse en ningún lado del código hasta ahora.
+
+    Cierra en falso a propósito: sin TEST_PDF_TOKEN configurada en el
+    entorno, el endpoint queda inutilizable para TODOS (403), no abierto.
+    """
+    expected = os.environ.get("TEST_PDF_TOKEN")
+    if not expected or not x_test_token or x_test_token != expected:
+        raise HTTPException(status_code=403, detail="No autorizado.")
+
+
+@app.post(
+    "/api/generate-report",
+    dependencies=[Depends(_rate_limit_generate_report), Depends(_require_test_token)],
+)
+async def generate_report_endpoint(payload: ChartRequest):
+    """Informe completo (LLM + PDF) -- uso interno/de prueba solamente.
+
+    Requiere el header `X-Test-Token` con el valor de TEST_PDF_TOKEN (ver
+    _require_test_token). El flujo de compra real no pasa por acá: después
+    de pagar, /api/webhook dispara _fulfill_payment directamente, que
+    llama a natal_engine/report_engine/pdf_engine sin pasar por esta ruta
+    HTTP ni por su límite de tasa.
     """
     date_str = payload.date.isoformat()
     time_str = payload.time.strftime("%H:%M")
@@ -304,6 +360,12 @@ async def payment_success(request: Request):
     return templates.TemplateResponse(request, "success.html")
 
 
+_ADMIN_ALERT_MAX_PER_WINDOW = 5
+_ADMIN_ALERT_WINDOW_SECONDS = 600.0
+_admin_alert_lock = threading.Lock()
+_admin_alert_sent_at: list[float] = []
+
+
 def _alert_admin(payment_id: str, customer_email: str | None, stage: str, error: BaseException) -> None:
     """Best-effort: avisa a SMTP_EMAIL que un pago aprobado no se entregó.
 
@@ -311,7 +373,34 @@ def _alert_admin(payment_id: str, customer_email: str | None, stage: str, error:
     mandar (ej. las mismas credenciales SMTP están rotas), el único
     recurso que queda es el log, así que como mínimo lo dejamos en CRITICAL
     para que sea imposible de no notar en los logs del servidor.
+
+    Tope global de hasta _ADMIN_ALERT_MAX_PER_WINDOW mails cada
+    _ADMIN_ALERT_WINDOW_SECONDS, sin importar la causa: /api/webhook acepta
+    cualquier payment_id numérico sin verificar firma todavía (ver nota en
+    mercadopago_webhook), así que alguien mandando basura ahí puede generar
+    un fallo de verificación por cada POST. Sin este tope, cada uno de esos
+    dispara un mail -- en volumen, eso puede hacer que Gmail LIMITE O
+    SUSPENDA la cuenta SMTP por comportamiento de espécimen de spam,
+    rompiendo también la entrega real a clientes. El tope no tapa el
+    problema (cada fallo real sigue quedando en la base vía mark_retry,
+    consultable), solo evita que el canal de aviso se convierta en el
+    vector de abuso.
     """
+    with _admin_alert_lock:
+        now = time.monotonic()
+        cutoff = now - _ADMIN_ALERT_WINDOW_SECONDS
+        while _admin_alert_sent_at and _admin_alert_sent_at[0] < cutoff:
+            _admin_alert_sent_at.pop(0)
+        if len(_admin_alert_sent_at) >= _ADMIN_ALERT_MAX_PER_WINDOW:
+            logger.critical(
+                "Alerta de administrador SUPRIMIDA por rate-limit (payment_id=%s, "
+                "stage=%s, error=%r) -- ya se mandaron %d alertas en los últimos "
+                "%.0fs. El estado real del pedido sigue en la base (orders).",
+                payment_id, stage, error, _ADMIN_ALERT_MAX_PER_WINDOW, _ADMIN_ALERT_WINDOW_SECONDS,
+            )
+            return
+        _admin_alert_sent_at.append(now)
+
     try:
         send_admin_alert_email(
             payment_id=payment_id,
@@ -509,9 +598,27 @@ def _fulfill_payment(payment_id: str) -> None:
                 pass
 
 
-@app.post("/api/webhook")
+@app.post("/api/webhook", dependencies=[Depends(_rate_limit_webhook)])
 async def mercadopago_webhook(request: Request, background_tasks: BackgroundTasks):
     """Notificaciones (IPN/Webhooks) de Mercado Pago.
+
+    SEGURIDAD -- pendiente, a propósito no implementado todavía: Mercado
+    Pago firma sus webhooks (header `x-signature`) y lo correcto es
+    validar esa firma ANTES de tocar la base o la API. No se implementó en
+    esta pasada porque el dominio de Mercado Pago no es alcanzable desde
+    este entorno para confirmar el formato EXACTO del manifiesto firmado
+    (y una verificación de firma mal implementada podría rechazar TODOS
+    los webhooks reales, cortando la entrega por completo -- peor que no
+    tenerla). El riesgo concreto de no tenerla está acotado: un
+    payment_id falso nunca puede generar una entrega fraudulenta, porque
+    _fulfill_payment vuelve a verificar el pago contra la API real de
+    Mercado Pago con nuestro propio access token antes de hacer nada (ver
+    más abajo) -- como mucho, basura ahí genera llamadas de más a la API
+    de Mercado Pago y alertas de más (mitigado por el rate limit de este
+    endpoint y el tope global de alertas en _alert_admin). Agregar la
+    verificación de firma real es el siguiente paso recomendado; la
+    "Clave secreta" para hacerlo está en el panel de Mercado Pago (Tu
+    negocio → Webhooks), separada del access token.
 
     Acepta tanto el formato actual de webhooks (JSON body
     {"type": "payment", "data": {"id": "..."}}) como el IPN legado
@@ -560,7 +667,7 @@ async def mercadopago_webhook(request: Request, background_tasks: BackgroundTask
         # nunca confiar en su forma. Los IDs de pago de Mercado Pago son
         # siempre numéricos; validar esto ANTES de tocar la base o de
         # mandarlo a la API evita valores con forma inesperada.
-        if not payment_id.isdigit():
+        if not payment_id.isdigit() or len(payment_id) > 20:
             logger.warning("payment_id con formato inesperado, se ignora: %r", payment_id)
             return {"status": "ignored"}
 
@@ -590,7 +697,7 @@ async def mercadopago_webhook(request: Request, background_tasks: BackgroundTask
     return {"status": "received"}
 
 
-@app.post("/api/create-preference")
+@app.post("/api/create-preference", dependencies=[Depends(_rate_limit_create_preference)])
 async def create_preference(payload: ChartRequest, request: Request):
     """Crea una preferencia real de Checkout Pro de Mercado Pago.
 
